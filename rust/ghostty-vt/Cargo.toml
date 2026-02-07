@@ -1,0 +1,12 @@
+[package]
+name = "ghostty-vt"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[features]
+# Placeholder for future feature flags.
+
+[dependencies]
