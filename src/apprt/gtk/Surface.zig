@@ -5,7 +5,9 @@ const apprt = @import("../../apprt.zig");
 const CoreSurface = @import("../../Surface.zig");
 const ApprtApp = @import("App.zig");
 const Application = @import("class/application.zig").Application;
-const Surface = @import("class/surface.zig").Surface;
+const surface_mod = @import("class/surface.zig");
+const Surface = surface_mod.Surface;
+const Clipboard = surface_mod.Clipboard;
 
 /// The GObject Surface
 surface: *Surface,
@@ -91,6 +93,16 @@ pub fn setClipboard(
         contents,
         confirm,
     );
+}
+
+/// The data structure for async clipboard operations.
+pub const ClipboardAsyncData = Clipboard.AsyncSetData;
+
+/// Schedule a clipboard set operation to run on the main GTK thread.
+/// This is safe to call from any thread. The data will be freed after
+/// the clipboard is set.
+pub fn setClipboardAsync(data: *ClipboardAsyncData) void {
+    Clipboard.setAsync(data);
 }
 
 pub fn defaultTermioEnv(self: *Self) !std.process.EnvMap {

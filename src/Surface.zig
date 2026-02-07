@@ -20,6 +20,7 @@ const builtin = @import("builtin");
 const assert = @import("quirks.zig").inlineAssert;
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
+const build_config = @import("build_config.zig");
 const global_state = &@import("global.zig").state;
 const oni = @import("oniguruma");
 const crash = @import("crash/main.zig");
@@ -204,6 +205,89 @@ const Search = struct {
 
         // Now it is safe to deinit the state
         self.state.deinit();
+    }
+};
+
+/// Context for background clipboard formatting thread.
+/// This holds all the data needed to format clipboard content and set
+/// it on the main thread, without holding the renderer mutex.
+const ClipboardThread = struct {
+    /// The snapshot of the selection data.
+    snapshot: terminal.ClipboardSnapshot,
+
+    /// The clipboard to set.
+    clipboard: apprt.Clipboard,
+
+    /// The format to use.
+    format: input.Binding.Action.CopyToClipboard,
+
+    /// GTK-specific: The surface to set the clipboard on.
+    /// This is a reference that must be released when done.
+    gtk_surface: if (build_config.app_runtime == .gtk) *apprt.gtk.Surface else void,
+
+    /// The allocator for async data.
+    alloc: Allocator,
+
+    /// Thread entry point for clipboard formatting.
+    pub fn threadMain(self: *ClipboardThread) void {
+        defer self.deinit();
+
+        const start_time = std.time.nanoTimestamp();
+
+        // Format the clipboard content
+        const plain_text = self.snapshot.formatPlainText(self.alloc) catch |err| {
+            log.warn("failed to format plain text for clipboard: {}", .{err});
+            return;
+        };
+        errdefer self.alloc.free(plain_text);
+
+        // Format HTML if needed
+        const html_text: ?[:0]const u8 = if (self.format == .html or self.format == .mixed)
+            self.snapshot.formatHtml(self.alloc) catch |err| {
+                log.warn("failed to format HTML for clipboard: {}", .{err});
+                return;
+            }
+        else
+            null;
+        errdefer if (html_text) |h| self.alloc.free(h);
+
+        const elapsed_ns = std.time.nanoTimestamp() - start_time;
+        const elapsed_ms = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000.0;
+        log.info("async clipboard: background formatting took {d:.2}ms (did not block main thread)", .{elapsed_ms});
+
+        // Platform-specific: schedule clipboard set on main thread
+        if (build_config.app_runtime == .gtk) {
+            // Create the async data for the GTK idle callback
+            const async_data = self.alloc.create(apprt.gtk.Surface.ClipboardAsyncData) catch |err| {
+                log.warn("failed to allocate async clipboard data: {}", .{err});
+                self.alloc.free(plain_text);
+                if (html_text) |h| self.alloc.free(h);
+                return;
+            };
+
+            async_data.* = .{
+                .surface = self.gtk_surface.gobj().ref(),
+                .clipboard_type = self.clipboard,
+                .plain_text = plain_text,
+                .html_text = html_text,
+                .alloc = self.alloc,
+            };
+
+            // Schedule the clipboard set on the GTK main thread
+            apprt.gtk.Surface.setClipboardAsync(async_data);
+        } else {
+            // For non-GTK platforms, we'd need to implement a similar mechanism.
+            // For now, just free the memory since we can't safely set clipboard from here.
+            log.warn("async clipboard not implemented for this platform", .{});
+            self.alloc.free(plain_text);
+            if (html_text) |h| self.alloc.free(h);
+        }
+    }
+
+    fn deinit(self: *ClipboardThread) void {
+        self.snapshot.deinit();
+        // Note: gtk_surface is unref'd by the async callback, not here
+        self.alloc.destroy(self);
     }
 };
 
@@ -2192,6 +2276,13 @@ fn copySelectionToClipboards(
     clipboards: []const apprt.Clipboard,
     format: input.Binding.Action.CopyToClipboard,
 ) !void {
+    const start_time = std.time.nanoTimestamp();
+    defer {
+        const elapsed_ns = std.time.nanoTimestamp() - start_time;
+        const elapsed_ms = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000.0;
+        log.info("sync clipboard: main thread blocked for {d:.2}ms (format + set)", .{elapsed_ms});
+    }
+
     // Create an arena to simplify memory management here.
     var arena = ArenaAllocator.init(self.alloc);
     defer arena.deinit();
@@ -2303,6 +2394,95 @@ fn copySelectionToClipboards(
             .{ clipboard, err },
         );
     };
+}
+
+/// Copy selection to clipboard asynchronously using a background thread.
+/// This creates a snapshot of the selection while holding the mutex, then
+/// releases the mutex and spawns a thread to format and set the clipboard.
+///
+/// The mutex MUST be held when calling this function.
+/// The mutex will be RELEASED before this function returns.
+///
+/// This is only available on platforms that support async clipboard (GTK).
+/// Returns true if the async path was used, false if the caller should
+/// fall back to the synchronous path.
+fn copySelectionToClipboardsAsync(
+    self: *Surface,
+    sel: terminal.Selection,
+    clipboard: apprt.Clipboard,
+    format: input.Binding.Action.CopyToClipboard,
+) bool {
+    // Only GTK supports async clipboard currently
+    if (build_config.app_runtime != .gtk) {
+        return false;
+    }
+
+    const start_time = std.time.nanoTimestamp();
+
+    // Create snapshot format options
+    const snapshot_opts: terminal.ClipboardSnapshot.FormatOptions = .{
+        .trim = self.config.clipboard_trim_trailing_spaces,
+        .unwrap = true,
+        .background = self.io.terminal.colors.background.get(),
+        .foreground = self.io.terminal.colors.foreground.get(),
+        .palette = &self.io.terminal.colors.palette.current,
+    };
+
+    // Create the snapshot while holding the mutex
+    var snapshot = terminal.ClipboardSnapshot.init(
+        self.alloc,
+        self.io.terminal.screens.active,
+        sel,
+        snapshot_opts,
+    ) catch |err| {
+        log.warn("failed to create clipboard snapshot: {}", .{err});
+        return false;
+    };
+    errdefer snapshot.deinit();
+
+    // Create the thread context
+    const thread_ctx = self.alloc.create(ClipboardThread) catch |err| {
+        log.warn("failed to allocate clipboard thread context: {}", .{err});
+        snapshot.deinit();
+        return false;
+    };
+    errdefer self.alloc.destroy(thread_ctx);
+
+    // Get the GTK surface and ref it for the thread
+    const gtk_surface = if (build_config.app_runtime == .gtk)
+        self.rt_surface
+    else
+        {};
+
+    thread_ctx.* = .{
+        .snapshot = snapshot,
+        .clipboard = clipboard,
+        .format = format,
+        .gtk_surface = gtk_surface,
+        .alloc = self.alloc,
+    };
+
+    // Release the mutex before spawning the thread
+    self.renderer_state.mutex.unlock();
+
+    const elapsed_ns = std.time.nanoTimestamp() - start_time;
+    const elapsed_ms = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000.0;
+    log.info("async clipboard: main thread blocked for {d:.2}ms (snapshot creation)", .{elapsed_ms});
+
+    // Spawn the background thread
+    const thread = std.Thread.spawn(.{}, ClipboardThread.threadMain, .{thread_ctx}) catch |err| {
+        log.warn("failed to spawn clipboard thread: {}", .{err});
+        // Re-lock mutex since caller expects it to be held on error
+        self.renderer_state.mutex.lock();
+        thread_ctx.snapshot.deinit();
+        self.alloc.destroy(thread_ctx);
+        return false;
+    };
+
+    // Detach the thread - it will clean itself up
+    thread.detach();
+
+    return true;
 }
 
 /// Set the selection contents.
@@ -5327,29 +5507,55 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
 
         .copy_to_clipboard => |format| {
             self.renderer_state.mutex.lock();
-            defer self.renderer_state.mutex.unlock();
 
             if (self.io.terminal.screens.active.selection) |sel| {
-                try self.copySelectionToClipboards(
+                // Try the async path first (releases mutex internally on success)
+                const used_async = self.copySelectionToClipboardsAsync(
                     sel,
-                    &.{.standard},
+                    .standard,
                     format,
                 );
 
-                // Clear the selection if configured to do so.
-                if (self.config.selection_clear_on_copy) {
-                    if (self.setSelection(null)) {
-                        self.queueRender() catch |err| {
-                            log.warn("failed to queue render after clear selection err={}", .{err});
-                        };
-                    } else |err| {
-                        log.warn("failed to clear selection after copy err={}", .{err});
+                if (used_async) {
+                    // Async path succeeded and released the mutex.
+                    // Re-acquire it to clear selection if needed.
+                    if (self.config.selection_clear_on_copy) {
+                        self.renderer_state.mutex.lock();
+                        defer self.renderer_state.mutex.unlock();
+                        if (self.setSelection(null)) {
+                            self.queueRender() catch |err| {
+                                log.warn("failed to queue render after clear selection err={}", .{err});
+                            };
+                        } else |err| {
+                            log.warn("failed to clear selection after copy err={}", .{err});
+                        }
+                    }
+                } else {
+                    // Async not available or failed, use sync path.
+                    // Mutex is still held.
+                    defer self.renderer_state.mutex.unlock();
+                    try self.copySelectionToClipboards(
+                        sel,
+                        &.{.standard},
+                        format,
+                    );
+
+                    // Clear the selection if configured to do so.
+                    if (self.config.selection_clear_on_copy) {
+                        if (self.setSelection(null)) {
+                            self.queueRender() catch |err| {
+                                log.warn("failed to queue render after clear selection err={}", .{err});
+                            };
+                        } else |err| {
+                            log.warn("failed to clear selection after copy err={}", .{err});
+                        }
                     }
                 }
 
                 return true;
             }
 
+            self.renderer_state.mutex.unlock();
             return false;
         },
 

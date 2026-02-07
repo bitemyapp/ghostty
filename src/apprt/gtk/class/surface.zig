@@ -3587,7 +3587,7 @@ fn translateMouseButton(button: c_uint) input.MouseButton {
 }
 
 /// A namespace for our clipboard-related functions so Surface isn't SO large.
-const Clipboard = struct {
+pub const Clipboard = struct {
     /// Set the clipboard contents.
     pub fn set(
         self: *Surface,
@@ -3943,6 +3943,109 @@ const Clipboard = struct {
         self: *Surface,
         state: apprt.ClipboardRequest,
     };
+
+    /// Data passed to the async clipboard set idle callback.
+    /// This owns the memory for the clipboard content and must free it.
+    pub const AsyncSetData = struct {
+        /// The surface to set the clipboard on (reffed).
+        surface: *Surface,
+        /// The clipboard type to set.
+        clipboard_type: apprt.Clipboard,
+        /// Plain text content (null-terminated, owned).
+        plain_text: ?[:0]const u8,
+        /// HTML content (null-terminated, owned).
+        html_text: ?[:0]const u8,
+        /// The allocator used to allocate this data.
+        alloc: Allocator,
+
+        pub fn deinit(self: *AsyncSetData) void {
+            if (self.plain_text) |t| self.alloc.free(t);
+            if (self.html_text) |t| self.alloc.free(t);
+            self.surface.unref();
+            self.alloc.destroy(self);
+        }
+    };
+
+    /// Set the clipboard asynchronously from a background thread.
+    /// This schedules the actual clipboard setting on the GTK main thread.
+    /// The AsyncSetData will be freed after the clipboard is set.
+    pub fn setAsync(data: *AsyncSetData) void {
+        _ = glib.idleAddOnce(idleSetClipboard, data);
+    }
+
+    /// Idle callback that sets the clipboard on the main thread.
+    fn idleSetClipboard(ud: ?*anyopaque) callconv(.c) void {
+        const data: *AsyncSetData = @ptrCast(@alignCast(ud orelse return));
+        defer data.deinit();
+
+        const priv = data.surface.private();
+        const clipboard = get(
+            priv.gl_area.as(gtk.Widget),
+            data.clipboard_type,
+        ) orelse return;
+
+        // Build content providers for each format we have
+        const alloc = Application.default().allocator();
+
+        // Count how many providers we need
+        var provider_count: usize = 0;
+        if (data.plain_text != null) provider_count += 1;
+        if (data.html_text != null) provider_count += 1;
+
+        if (provider_count == 0) return;
+
+        const providers = alloc.alloc(*gdk.ContentProvider, provider_count) catch return;
+        defer alloc.free(providers);
+
+        var idx: usize = 0;
+
+        // Add plain text provider
+        if (data.plain_text) |text| {
+            const bytes = glib.Bytes.new(text.ptr, text.len);
+            defer bytes.unref();
+
+            // Add both text/plain and text/plain;charset=utf-8
+            const text_provider_atoms = [_][:0]const u8{
+                "text/plain;charset=utf-8",
+                "text/plain",
+            };
+            var text_providers: [text_provider_atoms.len]*gdk.ContentProvider = undefined;
+            for (text_provider_atoms, 0..) |atom, j| {
+                const provider = gdk.ContentProvider.newForBytes(atom, bytes);
+                text_providers[j] = provider;
+            }
+            const text_union = gdk.ContentProvider.newUnion(
+                &text_providers,
+                text_providers.len,
+            );
+            providers[idx] = text_union;
+            idx += 1;
+        }
+
+        // Add HTML provider
+        if (data.html_text) |html| {
+            const bytes = glib.Bytes.new(html.ptr, html.len);
+            defer bytes.unref();
+            const provider = gdk.ContentProvider.newForBytes("text/html", bytes);
+            providers[idx] = provider;
+            idx += 1;
+        }
+
+        // Set the clipboard
+        const all = gdk.ContentProvider.newUnion(providers.ptr, providers.len);
+        defer all.unref();
+        _ = clipboard.setContent(all);
+
+        // Emit the clipboard-write signal
+        if (data.plain_text) |text| {
+            Surface.signals.@"clipboard-write".impl.emit(
+                data.surface,
+                null,
+                .{ data.clipboard_type, text.ptr },
+                null,
+            );
+        }
+    }
 };
 
 /// Compute a fraction [0.0, 1.0] from the supplied progress, which is clamped

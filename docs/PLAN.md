@@ -7,6 +7,12 @@ Assumptions
 - We preserve the existing C embedding API in include/ghostty.h, even if its implementation moves to Rust.
 - “Entire project in Rust” applies to the shared core and platform integrations; platform UI constraints (SwiftUI on macOS, GTK on Linux) may require non‑Rust glue.
 
+Decisions (2026-02-04)
+
+- Keep the existing GUI code for now (SwiftUI on macOS, GTK on Linux). We will only replace the shared core with Rust and re-evaluate a full Rust UI rewrite later.
+- Incremental coexistence is allowed, with Rust and Zig living in separate sub-directories during the port.
+- Linux/GTK is the first-class platform during the port.
+
 Plan
 
 1. Phase 0: Scope, acceptance criteria, and invariants

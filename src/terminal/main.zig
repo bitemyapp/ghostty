@@ -40,6 +40,7 @@ pub const Point = point.Point;
 pub const ReadonlyHandler = stream_readonly.Handler;
 pub const ReadonlyStream = stream_readonly.Stream;
 pub const RenderState = render.RenderState;
+pub const ClipboardSnapshot = @import("ClipboardSnapshot.zig");
 pub const Screen = @import("Screen.zig");
 pub const ScreenSet = @import("ScreenSet.zig");
 pub const Scrollbar = PageList.Scrollbar;
